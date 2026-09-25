@@ -1,0 +1,128 @@
+# ==============================================================================
+# EXTEND FROZEN MXENE PRODUCTION RUN (oh / f / mix)
+#
+# Resumes from a checkpoint, appends blocks under <term>_ext tag.
+# Water uses fix shake (fully stable on rigid substrates).
+#
+# Run (first extension):
+#   lmpgpu -var term oh -var src base -var seg 1 -var rs 1 -in 04_analysis/extend_frozen.in
+# Continue an existing extension:
+#   lmpgpu -var term oh -var src ext -var seg 2 -var rs 1 -in 04_analysis/extend_frozen.in
+# ==============================================================================
+
+# --- 1. Initialization ---
+units           real
+atom_style      full
+boundary        p p f
+processors      * * 1
+newton          off
+package gpu 1 neigh no
+
+variable        term index oh          # oh / f / mix
+variable        src  index base        # base = resume original, ext = resume extension
+variable        seg  index 1           # Segment index
+variable        rs   index 1           # Checkpoint index: 1 or 2
+
+# Output tag includes segment index if seg > 1
+if "${seg} > 1" then &
+  "variable otag string ${term}_ext_seg${seg}" &
+else &
+  "variable otag string ${term}_ext"
+
+log             ../data/mxene/log_${otag}.lammps
+
+# --- 2. Run parameters (8 blocks x 0.25 ns = 2.0 ns total) ---
+variable        nblocks    equal 8
+variable        blocksteps equal 125000
+variable        info       string ../data/mxene/run_info_${otag}.txt
+variable        outfile    string ../data/mxene/equil_mxene_${otag}.data
+
+# --- 3. Read binary restart checkpoint ---
+if "${src} == ext" then &
+  "read_restart ../data/mxene/restart_${otag}.${rs}" &
+else &
+  "read_restart ../data/mxene/restart_${term}.${rs}"
+
+# --- 4. Groups ---
+group           water   type 1 2
+group           mxene   type 3 4 5 6 7 8
+
+variable        z_wtop equal bound(water,zmax)
+print "extend_start_water_top  $(v_z_wtop:%.3f)" file ${info} screen no
+
+# --- 5. Atomic charges (SPC/E + IFF) ---
+set type 1 charge -0.8476   # OW
+set type 2 charge  0.4238   # HW
+set type 3 charge  0.35     # ti1
+set type 4 charge  0.675    # ti2
+set type 5 charge -0.35     # cx
+set type 6 charge -0.7875   # omx
+set type 7 charge  0.2875   # hoy
+set type 8 charge -0.5      # fx
+
+# --- 6. Nonbonded potential & neighbor lists ---
+pair_style      lj/cut/coul/long 12.0
+pair_modify     mix arithmetic
+kspace_style    pppm 1.0e-4
+kspace_modify   slab 3.0
+
+neighbor        2.0 bin
+neigh_modify    every 1 delay 0 check yes one 10000
+neigh_modify    exclude group mxene mxene       # Skip pair search within rigid base
+comm_modify     cutoff 25.0 vel yes
+special_bonds   lj/coul 0.0 0.0 0.0
+
+# Pair coefficients (epsilon [kcal/mol], sigma [A])
+pair_coeff      1 1  0.1553   3.166     # OW
+pair_coeff      2 2  0.0000   0.000     # HW
+pair_coeff      3 3  0.20     2.0045    # ti1
+pair_coeff      4 4  0.20     2.0045    # ti2
+pair_coeff      5 5  0.07     3.3854    # cx
+pair_coeff      6 6  0.15     3.1182    # omx
+pair_coeff      7 7  0.015    0.9666    # hoy
+pair_coeff      8 8  0.15     2.9400    # fx
+
+# --- 7. Boundary constraints ---
+velocity        mxene set 0.0 0.0 0.0 units box
+fix             freeze mxene setforce 0.0 0.0 0.0
+
+# Stiff harmonic ceiling at z = 100 A (30 A buffer below box zhi=130 A)
+fix             wall_top water wall/harmonic zhi 100.0 100.0 1.0 10.0 units box
+
+# Water harmonic bond/angle placeholders for SHAKE
+bond_coeff      * 1000.0  1.0
+angle_coeff     * 1000.0  109.47
+
+balance         1.1 shift xy 20 1.05 weight time 1.0
+
+# --- 8. Thermostat and integrators ---
+compute         Twat water temp
+fix             lang water langevin 300.0 300.0 100.0 699483
+fix_modify      lang temp Twat
+fix             nve  water nve
+fix             shk  water shake 1.0e-4 20 0 b 1 a 1
+
+# --- 9. Output setup ---
+timestep        2.0
+thermo_style    custom step c_Twat pe ke etotal atoms
+thermo          1000
+thermo_modify   lost warn                       # Placed after thermo_style so it is active
+restart         100000 ../data/mxene/restart_${otag}.1 ../data/mxene/restart_${otag}.2
+
+# --- 10. Extended production loop ---
+reset_timestep  0
+dump            d_prod water custom 5000 ../dump/mxene_${otag}_wetting.lammpstrj id type x y z
+
+label           prod_loop
+variable        ib loop ${nblocks}
+print ">>> EXT BLOCK ${ib} of ${nblocks} <<<"
+run             ${blocksteps}
+print "block_${ib}_water_top  $(v_z_wtop:%.3f)" append ${info} screen no
+write_data      ../data/mxene/equil_mxene_${otag}_block${ib}.data nocoeff nofix
+next            ib
+jump            SELF prod_loop
+
+# --- 11. Final output ---
+write_data      ${outfile} nocoeff nofix
+print "final_water_top  $(v_z_wtop:%.3f)" append ${info} screen no
+print "SUCCESS: ${otag}: ${nblocks}x${blocksteps} extra steps completed."

@@ -1,0 +1,159 @@
+# ==============================================================================
+# EXTEND FLEXIBLE MXENE PRODUCTION RUN (fflex / ohflex)
+#
+# Resumes from a checkpoint, appends blocks under <term>_ext tag.
+# Water uses fix rigid/small molecule; surface terminations are mobile.
+#
+# Run (first extension of the original run):
+#   lmpgpu -var term fflex -var src base -var seg 1 -var rs 2 -in 04_analysis/extend_equal_flex.in
+#
+# Continue that extension (next segment):
+#   lmpgpu -var term fflex -var src ext -var seg 2 -var rs 1 -in 04_analysis/extend_equal_flex.in
+# ==============================================================================
+
+# --- 1. Initialization ---
+units           real
+atom_style      full
+boundary        p p f
+processors      * * 1
+newton          off
+package gpu 1 neigh no
+
+variable        term index fflex       # fflex / ohflex
+variable        rs   index 1           # Checkpoint index: 1 or 2
+variable        otag string ${term}_ext
+
+log             ../data/mxene/log_${otag}.lammps
+
+# --- 2. Variant configuration ---
+# Defaults for fflex (mobile Fluorine)
+variable        mtype equal 8
+variable        dt    equal 2.0
+variable        dprod equal 5000
+variable        rsint equal 100000
+variable        lseed equal 131313
+variable        ldamp equal 50.0
+variable        nblocks    equal 8
+variable        blocksteps equal 125000
+
+# Overrides for ohflex (mobile Hydroxyl H)
+if "${term} == ohflex" then &
+  "variable mtype equal 7" &
+  "variable dt    equal 0.5" &
+  "variable dprod equal 20000" &
+  "variable rsint equal 200000" &
+  "variable lseed equal 424242" &
+  "variable ldamp equal 100.0" &
+  "variable nblocks    equal 3" &
+  "variable blocksteps equal 1000000"
+
+variable        info string ../data/mxene/run_info_${otag}.txt
+variable        outfile string ../data/mxene/equil_mxene_${otag}.data
+
+# --- 3. Read restart checkpoint ---
+variable        src index base         # 'base' resumes original, 'ext' resumes extension
+if "${src} == ext" then &
+  "read_restart ../data/mxene/restart_${otag}.${rs}" &
+else &
+  "read_restart ../data/mxene/restart_${term}.${rs}"
+
+# --- 4. Groups ---
+group           water   type 1 2
+group           mxene   type 3 4 5 6 7 8
+group           mobileT type ${mtype}               # Active surface termination
+group           frozen  subtract mxene mobileT      # Rigid substrate base
+
+variable        z_wtop equal bound(water,zmax)
+print "extend_start_water_top  $(v_z_wtop:%.3f)" file ${info} screen no
+
+# --- 5. Atomic charges (SPC/E + IFF) ---
+set type 1 charge -0.8476
+set type 2 charge  0.4238
+set type 3 charge  0.35
+set type 4 charge  0.675
+set type 5 charge -0.35
+set type 6 charge -0.7875
+set type 7 charge  0.2875
+set type 8 charge -0.5
+
+# --- 6. Nonbonded potential & neighbor lists ---
+pair_style      lj/cut/coul/long 12.0
+pair_modify     mix arithmetic
+kspace_style    pppm 1.0e-4
+kspace_modify   slab 3.0
+
+neighbor        1.0 bin
+neigh_modify    every 1 delay 0 check yes one 10000
+neigh_modify    exclude group frozen frozen         # Skip pairs within rigid base
+comm_modify     cutoff 35.0 vel yes                        # Wide cutoff prevents ghost loss
+special_bonds   lj/coul 0.0 0.0 0.0
+
+pair_coeff      1 1  0.1553   3.166
+pair_coeff      2 2  0.0000   0.000
+pair_coeff      3 3  0.20     2.0045
+pair_coeff      4 4  0.20     2.0045
+pair_coeff      5 5  0.07     3.3854
+pair_coeff      6 6  0.15     3.1182
+pair_coeff      7 7  0.015    0.9666
+pair_coeff      8 8  0.15     2.9400
+
+# --- 7. Boundary constraints ---
+velocity        frozen set 0.0 0.0 0.0 units box
+fix             freeze frozen setforce 0.0 0.0 0.0
+fix             wall_top water wall/harmonic zhi EDGE 100.0 1.0 8.0
+thermo_modify   lost warn
+
+# --- 8. Bonded terms ---
+angle_style     none
+
+if "${term} == ohflex" then &
+  "bond_style hybrid zero harmonic" &
+  "bond_coeff 1 zero" &
+  "bond_coeff 2 harmonic 495.0 0.929" &
+else &
+  "bond_style none"
+
+# --- 9. Thermostats & integrators ---
+compute         Twat water   temp
+compute         Tmob mobileT temp
+
+# Rigid water via rigid/small (replaces SHAKE for stability)
+fix             lang water langevin 300.0 300.0 100.0 699483
+fix_modify      lang temp Twat
+fix             rig  water rigid/small molecule
+
+# Surface termination thermostat
+fix             langM mobileT langevin 300.0 300.0 ${ldamp} ${lseed}
+fix_modify      langM temp Tmob
+fix             nveM  mobileT nve
+
+# Tether mobile Fluorine to its crystal site (OH uses physical O-H bond)
+if "${term} != ohflex" then "fix tether mobileT spring/self 50.0"
+
+compute         dsp  mobileT displace/atom
+compute         maxd mobileT reduce max c_dsp[4]
+
+# --- 10. Output setup ---
+timestep        ${dt}
+thermo_style    custom step c_Twat c_Tmob c_maxd pe ke etotal atoms
+thermo          1000
+thermo_modify   lost warn
+restart         ${rsint} ../data/mxene/restart_${otag}.1 ../data/mxene/restart_${otag}.2
+
+# --- 11. Extended production loop ---
+reset_timestep  0
+dump            d_prod water custom ${dprod} ../dump/mxene_${otag}_wetting.lammpstrj id type x y z
+
+label           prod_loop
+variable        ib loop ${nblocks}
+print ">>> EXT BLOCK ${ib} of ${nblocks} <<<"
+run             ${blocksteps}
+print "block_${ib}_water_top  $(v_z_wtop:%.3f)" append ${info} screen no
+write_data      ../data/mxene/equil_mxene_${otag}_block${ib}.data nocoeff nofix
+next            ib
+jump            SELF prod_loop
+
+# --- 12. Final output ---
+write_data      ${outfile} nocoeff nofix
+print "final_water_top  $(v_z_wtop:%.3f)" append ${info} screen no
+print "SUCCESS: ${otag}: ${nblocks}x${blocksteps} extra steps completed."
